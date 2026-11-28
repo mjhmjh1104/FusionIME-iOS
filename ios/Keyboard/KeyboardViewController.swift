@@ -5,7 +5,7 @@ import FusionCore
 
 class KeyboardViewController:UIInputViewController {
     private var store:SettingsStore!
-    private var model:KeyboardModel!
+    private(set) var model:KeyboardModel!
     private var host:UIHostingController<KeyboardView>?
     private var heightConstraint:NSLayoutConstraint?
     private var subscriptions=Set<AnyCancellable>()
@@ -14,26 +14,31 @@ class KeyboardViewController:UIInputViewController {
     private var expectedBefore:String?
     private var expectedAfter:String?
     private var expectedSelection:String?
+    private var expectedHasText=false
     private var hasMarkedText=false
     private var reportedLanguage:String?
     private var isVisible=false
+    private var contextRefresh:Task<Void,Never>?
 
+    func makeSettingsStore()->SettingsStore { SettingsStore(allowShared:hasFullAccess) }
     override func viewDidLoad() {
         super.viewDidLoad()
-        store=SettingsStore(allowShared:hasFullAccess)
+        store=makeSettingsStore()
         model=KeyboardModel(store:store)
         model.fullAccess=hasFullAccess
         model.prepareInput={ [weak self] in self?.reconcileContext() ?? false }
         model.insert={ [weak self] text in self?.mutate { $0.insertText(text) } }
         model.mark={ [weak self] text in
             guard let self else { return }
-            self.mutate { proxy in KeyboardDocumentEditor.setMarkedText(text,in:proxy,starting:!self.hasMarkedText) }
+            guard self.mutate({ proxy in KeyboardDocumentEditor.setMarkedText(text,in:proxy,starting:!self.hasMarkedText) }) else { return }
             self.hasMarkedText = !text.isEmpty
+            if !text.isEmpty { self.expectedHasText=true }
         }
         model.markAt={ [weak self] text,offset in
             guard let self else { return }
-            self.mutate { proxy in KeyboardDocumentEditor.setMarkedText(text,in:proxy,starting:!self.hasMarkedText,selectedOffset:offset) }
+            guard self.mutate({ proxy in KeyboardDocumentEditor.setMarkedText(text,in:proxy,starting:!self.hasMarkedText,selectedOffset:offset) }) else { return }
             self.hasMarkedText = !text.isEmpty
+            if !text.isEmpty { self.expectedHasText=true }
         }
         model.unmark={ [weak self] in
             self?.mutate { $0.unmarkText() }; self?.hasMarkedText=false
@@ -82,6 +87,7 @@ class KeyboardViewController:UIInputViewController {
     }
     override func viewWillDisappear(_ animated:Bool) {
         isVisible=false
+        contextRefresh?.cancel();contextRefresh=nil
         for menu in view.subviews.compactMap({$0 as? LanguageSelectionOverlay}) { menu.onDismiss?() }
         // WebKit discards an outstanding marked range when switching keyboards.
         // Finalize only the existing range in the same document: never submit a
@@ -89,7 +95,8 @@ class KeyboardViewController:UIInputViewController {
         if hasMarkedText, let documentID, documentID == currentDocumentID,
            expectedBefore == textDocumentProxy.documentContextBeforeInput,
            expectedAfter == textDocumentProxy.documentContextAfterInput,
-           expectedSelection == textDocumentProxy.selectedText {
+           expectedSelection == textDocumentProxy.selectedText,
+           expectedHasText == textDocumentProxy.hasText {
             writing=true; textDocumentProxy.unmarkText(); writing=false
         }
         hasMarkedText=false; model?.suspend()
@@ -103,13 +110,29 @@ class KeyboardViewController:UIInputViewController {
         super.didReceiveMemoryWarning(); model?.releaseIdleResources()
     }
     override func viewDidLayoutSubviews() { super.viewDidLayoutSubviews(); updateHeight() }
-    override func textDidChange(_ textInput:UITextInput?) { let changed=reconcileContext(); updateTraits();if changed { model?.resumeLatinSuggestions() } }
-    override func selectionDidChange(_ textInput:UITextInput?) { if reconcileContext() { updateTraits();model?.resumeLatinSuggestions() } }
-    private func mutate(_ change:(UITextDocumentProxy)->Void) {
+    override func textDidChange(_ textInput:UITextInput?) { refreshContext();scheduleContextRefresh() }
+    override func selectionDidChange(_ textInput:UITextInput?) { refreshContext();scheduleContextRefresh() }
+    private func refreshContext() {
+        let changed=reconcileContext();updateTraits()
+        if changed { model?.resumeLatinSuggestions() }
+    }
+    private func scheduleContextRefresh() {
+        guard !writing else { return }
+        contextRefresh?.cancel()
+        // Some hosts notify before their proxy reflects a Send/clear operation.
+        // Re-read once on the next main-actor turn, even without another key press.
+        contextRefresh=Task { @MainActor [weak self] in
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            self?.refreshContext()
+        }
+    }
+    @discardableResult private func mutate(_ change:(UITextDocumentProxy)->Void)->Bool {
         guard let currentDocumentID, documentID == nil || documentID == currentDocumentID else {
-            hasMarkedText=false; model.cancelForExternalChange(); snapshot(); return
+            hasMarkedText=false; model.cancelForExternalChange(); snapshot(); return false
         }
         writing=true; change(textDocumentProxy); snapshot(); writing=false
+        return true
     }
     /// UIKit can return nil before the host connects, despite the nonnull Swift API.
     /// Read the Objective-C property without its unconditional NSUUID -> UUID bridge.
@@ -121,11 +144,12 @@ class KeyboardViewController:UIInputViewController {
         expectedBefore=textDocumentProxy.documentContextBeforeInput
         expectedAfter=textDocumentProxy.documentContextAfterInput
         expectedSelection=textDocumentProxy.selectedText
+        expectedHasText=textDocumentProxy.hasText
     }
     @discardableResult private func reconcileContext()->Bool {
         guard model != nil, !writing else { return false }
         let proxy=textDocumentProxy
-        if documentID != currentDocumentID || expectedBefore != proxy.documentContextBeforeInput || expectedAfter != proxy.documentContextAfterInput || expectedSelection != proxy.selectedText {
+        if documentID != currentDocumentID || expectedBefore != proxy.documentContextBeforeInput || expectedAfter != proxy.documentContextAfterInput || expectedSelection != proxy.selectedText || expectedHasText != proxy.hasText {
             // The host already changed focus/selection. A WebKit document ID may
             // span multiple fields, so even unmarkText could target the old field.
             // Discard our state without sending any edit into the changed context.

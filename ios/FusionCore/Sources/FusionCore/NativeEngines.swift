@@ -44,6 +44,7 @@ final class NativeSession {
     private var candidateLimit=80
     private(set) var hasMoreCandidates=false
     var cursorUTF16:Int { frame.cursorUTF16 }
+    var inputBeforeCursor:String { String(input.prefix(inputCursor)) }
     init(mode:InputMode,configuration:NativeConfiguration) throws {
         self.mode=mode; self.configuration=configuration
         profile=configuration.learning ? configuration.profile:FileManager.default.temporaryDirectory.appendingPathComponent("fusion-private-"+UUID().uuidString)

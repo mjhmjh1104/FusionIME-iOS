@@ -31,6 +31,11 @@ public final class CompositionEngine {
         return composition.utf16.count
     }
     public var textBeforeCompositionCursor:String { String(decoding:composition.utf16.prefix(compositionCursorUTF16),as:UTF16.self) }
+    public var touchPredictionPrefix:String {
+        if mode.language == .pinyin,let native { return native.inputBeforeCursor }
+        if mode.language == .korean { return String(String.UnicodeScalarView(raw.unicodeScalars.prefix(rawCursor ?? raw.unicodeScalars.count))) }
+        return textBeforeCompositionCursor
+    }
     public init(mode:InputMode = .init(language:.korean), lexicon:Lexicon? = nil,nativeConfiguration:NativeConfiguration? = .bundled) {
         self.mode=mode
         self.nativeConfiguration=nativeConfiguration
@@ -186,8 +191,13 @@ public final class CompositionEngine {
     }
     public func loadMoreCandidates() {
         guard hasMoreCandidates else { return }
-        if let native { _=apply(native.loadMore());return }
-        candidateLimit+=40;refresh()
+        let previous=candidates
+        repeat {
+            if let native { _=apply(native.loadMore()) }
+            else { candidateLimit+=40;refresh() }
+            // A page containing only duplicate spellings must not strand later
+            // candidates behind the same visible tail/pagination identity.
+        } while hasMoreCandidates && candidates == previous
     }
     public var autoCorrection:Candidate? {
         guard mode.language.isLatin,!isResumedWord,rawCursor == nil else { return nil }

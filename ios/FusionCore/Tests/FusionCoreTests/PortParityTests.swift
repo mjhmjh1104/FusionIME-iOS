@@ -212,4 +212,57 @@ final class PortParityTests:XCTestCase {
         XCTAssertEqual(correction.corrected(point:.init(x:43,y:25),frames:frames,codes:codes,learn:false),"a")
         XCTAssertNil(correction.corrected(point:.init(x:100,y:25),frames:frames,codes:codes,learn:false))
     }
+    func testNearestKeyFillsHorizontalVerticalAndDiagonalGutters() {
+        let frames=["a":CGRect(x:0,y:0,width:40,height:50),"b":CGRect(x:46,y:0,width:40,height:50),
+                    "c":CGRect(x:0,y:57,width:40,height:50),"d":CGRect(x:46,y:57,width:40,height:50)]
+        for (point,key) in [(CGPoint(x:42,y:25),"a"),(.init(x:44,y:25),"b"),
+                            (.init(x:20,y:53),"a"),(.init(x:20,y:54),"c"),
+                            (.init(x:42,y:53),"a"),(.init(x:44,y:54),"d")] {
+            XCTAssertEqual(TouchCorrection.nearest(point:point,frames:frames),key)
+            XCTAssertEqual(TouchCorrection().corrected(point:point,frames:frames,codes:[:],learn:true),key)
+        }
+        XCTAssertEqual(TouchCorrection.nearest(point:.init(x:43,y:25),frames:frames),"a")
+        XCTAssertNil(TouchCorrection.nearest(point:.init(x:120,y:25),frames:frames))
+        XCTAssertNil(TouchCorrection.nearest(point:.init(x:20,y:-20),frames:frames))
+        XCTAssertNil(TouchCorrection.nearest(point:.init(x:CGFloat.nan,y:25),frames:frames))
+        XCTAssertNil(TouchCorrection.nearest(point:.zero,frames:["empty":.zero]))
+        let unequal=["narrow":CGRect(x:0,y:0,width:20,height:40),"wide":CGRect(x:26,y:0,width:100,height:40)]
+        XCTAssertEqual(TouchCorrection.nearest(point:.init(x:24,y:20),frames:unequal),"wide")
+    }
+    func testGutterTouchesWorkAcrossEveryLanguageLayoutAndSymbolPage() {
+        var layouts=[LayoutCatalog.numbers,LayoutCatalog.symbols(),LayoutCatalog.symbols(second:true)]
+        for language in InputLanguage.allCases where language != .emoji {
+            for layout in language.layouts {
+                layouts.append(LayoutCatalog.rows(for:.init(language:language,layout:layout)))
+            }
+        }
+        for rows in layouts {
+            var frames:[String:CGRect]=[:],codes:[String:String]=[:]
+            for (y,row) in rows.enumerated() {
+                for (x,key) in row.enumerated() where !key.isSpacer {
+                    frames[key.id]=CGRect(x:x*46,y:y*57,width:40,height:50)
+                    codes[key.id]=key.code
+                }
+            }
+            let correction=TouchCorrection()
+            for row in rows {
+                for (left,right) in zip(row,row.dropFirst()) where !left.isSpacer && !right.isSpacer {
+                    let l=frames[left.id]!,r=frames[right.id]!
+                    for (point,id) in [(CGPoint(x:l.maxX+2,y:l.midY),left.id),(CGPoint(x:r.minX-2,y:r.midY),right.id)] {
+                        XCTAssertEqual(TouchCorrection.nearest(point:point,frames:frames),id)
+                        XCTAssertEqual(correction.corrected(point:point,frames:frames,codes:codes,learn:true),id)
+                    }
+                }
+            }
+        }
+    }
+    func testGutterTapsDoNotTrainAFalseTouchBias() {
+        let frames=["a":CGRect(x:0,y:0,width:40,height:50),"b":CGRect(x:46,y:0,width:40,height:50)]
+        let codes=["a":"A","b":"B"],trained=TouchCorrection(),reference=TouchCorrection()
+        for _ in 0..<200 { _=trained.corrected(point:.init(x:42,y:25),frames:frames,codes:codes,learn:true) }
+        for x in 0..<86 {
+            let point=CGPoint(x:x,y:25)
+            XCTAssertEqual(trained.corrected(point:point,frames:frames,codes:codes,learn:false),reference.corrected(point:point,frames:frames,codes:codes,learn:false))
+        }
+    }
 }

@@ -147,6 +147,68 @@ final class NativeEngineTests:XCTestCase {
         XCTAssertEqual(e.commit(candidate:first),"");XCTAssertEqual(e.composition,before)
         XCTAssertTrue(e.backspace());XCTAssertFalse(e.composition.hasPrefix("你"))
     }
+    func testPinyinPartialSelectionWhileTypingAndPaging() throws {
+        let e=engine(.pinyin)
+        for _ in 0..<30 {
+            e.reset()
+            for c in "taxi" { e.append(String(c)) }
+            while e.hasMoreCandidates { e.loadMoreCandidates() }
+            let ta=try XCTUnwrap(e.candidates.first{$0.text=="他" && $0.nativeID != nil})
+            XCTAssertEqual(e.commit(candidate:ta),"")
+            XCTAssertEqual(e.composition,"他xi")
+            for c in "huan" {
+                e.append(String(c))
+                while e.hasMoreCandidates { e.loadMoreCandidates() }
+                XCTAssertEqual(Set(e.candidates.map(\.id)).count,e.candidates.count)
+            }
+            XCTAssertEqual(e.composition,"他xihuan")
+            XCTAssertTrue(e.candidates.contains{$0.text=="他喜欢" || $0.text=="喜欢"},e.candidates.map(\.text).joined(separator:","))
+            let stale=try XCTUnwrap(e.candidates.last)
+            e.reset();e.append("ni")
+            XCTAssertEqual(e.commit(candidate:stale),"")
+            XCTAssertEqual(e.composition,"ni")
+        }
+    }
+    func testPinyinDictionaryBuffersAreReleasedBetweenSessions() {
+        let e=engine(.pinyin)
+        var baseline:UInt64=0
+        for round in 0..<160 {
+            e.append("taxihuan");e.reset();e.releaseNativeResources()
+            if round==19 { baseline=footprint() }
+        }
+        let final=footprint()
+        print("Pinyin repeated-session footprint: baseline=\(baseline), final=\(final)")
+        XCTAssertLessThan(final,baseline+4*1024*1024,"Pinyin dictionary buffers leak across keyboard sessions")
+    }
+    func testEveryLanguageRepeatedInputPagingAndResourceRelease() throws {
+        let inputs:[InputLanguage:String]=[
+            .korean:"반입금지",.japanese:"nihongonyuuryoku",.pinyin:"taxihuan",.zhuyin:"ㄋㄧˇㄏㄠˇ",
+            .english:"hello",.german:"hallo",.spanish:"hola",.french:"bonjour",.italian:"ciao",.portuguese:"ola",
+            .cangjie:"a",.quick:"a",.dayi:"a",.jyutping:"neihou",.vietnamese:"tieng",.emoji:"😀"]
+        let e=engine(.japanese)
+        for language in InputLanguage.allCases {
+            let input=try XCTUnwrap(inputs[language])
+            e.mode=InputMode(language:language)
+            var baseline:UInt64=0,peak:UInt64=0
+            for round in 0..<30 {
+                for c in input { e.append(String(c)) }
+                if language == .japanese { _=e.convertSpace() }
+                while e.hasMoreCandidates {
+                    let old=e.candidates
+                    e.loadMoreCandidates()
+                    XCTAssertTrue(e.candidates != old || !e.hasMoreCandidates,language.rawValue)
+                }
+                XCTAssertEqual(Set(e.candidates.map(\.id)).count,e.candidates.count,language.rawValue)
+                peak=max(peak,footprint())
+                _=e.commit();e.reset();e.releaseNativeResources()
+                XCTAssertFalse(e.hasLoadedNativeResources)
+                if round==9 { baseline=footprint() }
+            }
+            let final=footprint()
+            print("Language stress \(language.rawValue): baseline=\(baseline), final=\(final), peak=\(peak)")
+            XCTAssertLessThan(final,baseline+4*1024*1024,"\(language.rawValue) retains memory after repeated sessions")
+        }
+    }
     func testTraditionalAndDoublePinyin() {
         var mode=InputMode(language:.pinyin);mode.traditional=true;mode.doublePinyin = .xiaohe
         let e=engine(.pinyin,mode:mode);e.append("vsgo")

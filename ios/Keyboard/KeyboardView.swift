@@ -101,11 +101,13 @@ struct KeyboardView:View {
         }
         .onPreferenceChange(KeyFramesPreference.self) { frames in
             touches.frames=frames
-            touches.updateKeys(model.rows)
+            touches.updateKeys(model.touchKeys)
+            touches.updatePredictions(model.touchPriors,mode:model.mode.id)
         }
-        .onChange(of:model.rows) { rows in
+        .onChange(of:model.touchKeys) { rows in
             // Shift and Caps Lock change key values without moving their frames.
             touches.updateKeys(rows)
+            touches.updatePredictions(model.touchPriors,mode:model.mode.id)
             touches.reset()
         }
     }
@@ -123,12 +125,12 @@ struct KeyboardView:View {
             } else {
                 ScrollView(.horizontal,showsIndicators:false) {
                     LazyHGrid(rows:Array(repeating:GridItem(.fixed(candidateHeight),spacing:0),count:settings.candidateRows),spacing:0) {
-                        ForEach(visibleCandidates) { candidate in candidateView(candidate) }
+                        ForEach(visibleCandidates) { candidate in candidateView(candidate,expanded:false) }
                     }
-                }
+                }.modifier(CandidatePagination(model:model,enabled:store.settings.suggestions && !candidatesExpanded,expanded:false))
             }
             if !model.candidates.isEmpty {
-                Button { model.candidatesExpanded.toggle() } label: {
+                Button { model.toggleCandidates() } label: {
                     Image(systemName:model.candidatesExpanded ? "chevron.up":"chevron.down").frame(width:30,height:candidateHeight)
                 }.accessibilityLabel(L10n.text(model.candidatesExpanded ? "변환 후보 접기":"변환 후보 펼치기"))
             }
@@ -149,13 +151,14 @@ struct KeyboardView:View {
             LazyVStack(alignment:.leading,spacing:0) {
                 ForEach(Array(stride(from:0,to:visibleCandidates.count,by:40)),id:\.self) { start in
                     CandidateFlowLayout {
-                        ForEach(Array(visibleCandidates.dropFirst(start).prefix(40))) { candidate in candidateView(candidate) }
+                        ForEach(Array(visibleCandidates.dropFirst(start).prefix(40))) { candidate in candidateView(candidate,expanded:true) }
                     }
                 }
             }
-        }.frame(maxWidth:.infinity,maxHeight:.infinity)
+        }.modifier(CandidatePagination(model:model,enabled:store.settings.suggestions,expanded:true))
+            .frame(maxWidth:.infinity,maxHeight:.infinity)
     }
-    private func candidateView(_ candidate:Candidate)->some View {
+    private func candidateView(_ candidate:Candidate,expanded:Bool)->some View {
         Button { model.commit(candidate:candidate) } label: {
             VStack(spacing:0) {
                 CandidateTypography.text(candidate.text,size:candidate.annotation.isEmpty ? 20:18).lineLimit(1)
@@ -165,7 +168,13 @@ struct KeyboardView:View {
                 .background(candidate.focused ? KeyboardPalette.utility:.clear)
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("후보 \(candidate.text)")
-            .onAppear { model.loadMoreCandidates(after:candidate) }
+            .background {
+                if candidate == model.candidates.last {
+                    GeometryReader { geometry in
+                        Color.clear.preference(key:CandidateTailPreference.self,value:CandidateTail(candidate:candidate,frame:geometry.frame(in:.named(CandidatePagination.space(expanded)))))
+                    }
+                }
+            }
             .contextMenu { Button("이 후보 학습 지우기",role:.destructive) { model.forget(candidate) } }
     }
     func keyRow(_ row:[KeySpec],index:Int)->some View {
@@ -197,7 +206,8 @@ struct KeyboardView:View {
     }
     private func refreshTouchKeys()->Bool {
         // Touch dispatch must use the model now, not a previous SwiftUI frame.
-        touches.updateKeys(model.rows)
+        touches.updateKeys(model.touchKeys)
+        touches.updatePredictions(model.touchPriors,mode:model.mode.id)
         return model.isShifted
     }
     var shiftKey:some View {
@@ -210,11 +220,11 @@ struct KeyboardView:View {
                 Button { model.text("'") } label: { Text("'").font(.system(size:24)).frame(maxWidth:.infinity,maxHeight:.infinity) }
             } else {
                 ShiftKey(shifted:model.isShifted,capsLocked:model.capsLocked,press:{
-                    model.beginShift();touches.updateKeys(model.rows)
+                    model.beginShift();touches.updateKeys(model.touchKeys)
                 },release:{ cancelled in
-                    model.endShift(cancelled:cancelled);touches.updateKeys(model.rows)
-                },tap:{ model.shift();touches.updateKeys(model.rows) })
-                    .onDisappear { model.endShift(cancelled:true);touches.updateKeys(model.rows) }
+                    model.endShift(cancelled:cancelled);touches.updateKeys(model.touchKeys)
+                },tap:{ model.shift();touches.updateKeys(model.touchKeys) })
+                    .onDisappear { model.endShift(cancelled:true);touches.updateKeys(model.touchKeys) }
             }
         }.frame(maxWidth:.infinity,maxHeight:.infinity)
             .background(model.isShifted && !model.symbols ? KeyboardPalette.key:KeyboardPalette.utility,in:RoundedRectangle(cornerRadius:6))
@@ -264,6 +274,10 @@ struct KeyboardView:View {
             }
             SpaceKey(title:L10n.text("공백"),
                      action:model.space,move:model.cursor)
+            if let key=model.punctuationKey {
+                KeyCap(key:key,settings:settings,touches:touches,refreshKeys:refreshTouchKeys,pressBegan:model.useHeldShift,
+                       action:{model.text($0,holdingShift:$1)},flickAction:{model.flick($0,key:$1,holdingShift:$2)}).frame(width:34)
+            }
             if model.emoji || syllables { RepeatDeleteKey { model.backspace() }.frame(width:34) }
             utility(model.returnLabel,label:"Return") { model.enter() }.frame(width:wide ? 88:74)
         }.frame(height:wide ? 32:43)
@@ -271,6 +285,49 @@ struct KeyboardView:View {
     func utility(_ text:String,label:String,action:@escaping()->Void) -> some View {
         Button(action:action) { Text(L10n.text(text)).font(.system(size:16)).minimumScaleFactor(0.7).lineLimit(1).frame(maxWidth:.infinity,maxHeight:.infinity).background(KeyboardPalette.utility,in:RoundedRectangle(cornerRadius:6)) }
             .accessibilityLabel(L10n.text(label))
+    }
+}
+
+private struct CandidateTail:Equatable {
+    let candidate:Candidate
+    let frame:CGRect
+}
+private struct CandidateTailPreference:PreferenceKey {
+    static var defaultValue:CandidateTail? { nil }
+    static func reduce(value:inout CandidateTail?,nextValue:()->CandidateTail?) { value=nextValue() ?? value }
+}
+/// Lazy containers create offscreen cells, so onAppear is not a paging signal.
+/// Only the visible tail requests another page, after SwiftUI finishes layout.
+private struct CandidatePagination:ViewModifier {
+    @ObservedObject var model:KeyboardModel
+    let enabled:Bool
+    let expanded:Bool
+    @State private var tail:CandidateTail?
+    static func space(_ expanded:Bool)->String { expanded ? "fusion.expandedCandidates":"fusion.candidateStrip" }
+    func body(content:Content)->some View {
+        GeometryReader { viewport in
+            let candidate=visibleTail(in:viewport.size)
+            content.coordinateSpace(name:Self.space(expanded))
+                .onPreferenceChange(CandidateTailPreference.self) { tail=$0 }
+                .task(id:candidate.map { $0.id + ($0.nativeGeneration?.uuidString ?? "") }) {
+                    guard let candidate else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    model.loadMoreCandidates(after:candidate)
+                }
+        }
+    }
+    private func visibleTail(in size:CGSize)->Candidate? {
+        guard enabled,model.engine.hasMoreCandidates,let tail,tail.candidate == model.candidates.last,
+              CandidateViewport.containsTail(tail.frame,size:size) else { return nil }
+        return tail.candidate
+    }
+}
+enum CandidateViewport {
+    static func containsTail(_ frame:CGRect,size:CGSize)->Bool {
+        guard size.width>0,size.height>0,size.width.isFinite,size.height.isFinite,frame.width>0,frame.height>0,
+              frame.minX.isFinite,frame.minY.isFinite,frame.width.isFinite,frame.height.isFinite else { return false }
+        return CGRect(origin:.zero,size:size).intersects(frame)
     }
 }
 
@@ -301,6 +358,13 @@ private struct CandidateFlowLayout:Layout {
     }
 }
 
+/// Cover half of each 6-point horizontal / 5-or-7-point vertical gutter without
+/// changing the drawn key or taking over a neighbouring utility button.
+struct KeyHitShape:Shape {
+    var wide:Bool
+    func path(in rect:CGRect)->Path { Path(rect.insetBy(dx:-3,dy:wide ? -2.5:-3.5)) }
+}
+
 struct KeyCap:View {
     let key:KeySpec
     let settings:KeyboardSettings
@@ -309,16 +373,16 @@ struct KeyCap:View {
     let pressBegan:()->Bool
     let action:(String,Bool)->Void
     let flickAction:(FlickAction,KeySpec,Bool)->Void
-    @State private var pressed=false
     @State private var direction=0
     @State private var longPressed=false
     @State private var startKey:KeySpec?
     @State private var holdTask:Task<Void,Never>?
     @GestureState private var tracking=false
-    private var highlighted:Bool { key.flick || settings.touchMode == .flick ? pressed:touches.active.values.contains(key.id) }
+    private var highlighted:Bool { touches.active.values.contains(key.id) }
     private var labels:[String] { key.hints ?? key.values }
     var body:some View {
         face.background(GeometryReader { geometry in Color.clear.preference(key:KeyFramesPreference.self,value:[key.id:geometry.frame(in:.named("fusion.keys"))]) })
+            .contentShape(KeyHitShape(wide:touches.width>550))
             .gesture(DragGesture(minimumDistance:0,coordinateSpace:.named("fusion.keys"))
                 .updating($tracking) { _,tracking,_ in tracking=true }
                 .onChanged { value in
@@ -326,8 +390,8 @@ struct KeyCap:View {
                     if startKey == nil {
                         longPressed=false
                         touches.begin(key.id,holdingShift:pressBegan())
-                        startKey=key.flick ? touches.key(key.id,start:key.id) ?? key:touches.target(value.startLocation,correct:settings.touchCorrection,learn:true,start:key.id) ?? key
-                        if let startKey,!key.flick,startKey.values.count>1 {
+                        startKey=touches.target(value.startLocation,correct:settings.touchCorrection,learn:!key.flick,start:key.id) ?? key
+                        if let startKey,!startKey.flick,startKey.values.count>1 {
                             holdTask=Task { @MainActor in
                                 do { try await Task.sleep(nanoseconds:350_000_000) } catch { return }
                                 guard !Task.isCancelled,self.startKey != nil else { return }
@@ -338,10 +402,10 @@ struct KeyCap:View {
                     }
                     if longPressed { touches.trackAlternatives(start:key.id,point:value.location);return }
                     if max(abs(value.translation.width),abs(value.translation.height))>settings.flickSensitivity { holdTask?.cancel();holdTask=nil }
-                    pressed=true;direction=flickDirection(value.translation)
-                    if !key.flick && settings.touchMode == .seek {
+                    direction=flickDirection(value.translation)
+                    if !(startKey ?? key).flick && settings.touchMode == .seek {
                         touches.highlight(start:key.id,key:touches.target(value.location,correct:settings.touchCorrection,learn:false,start:key.id,preferCurrent:preferCurrent))
-                    }
+                    } else { touches.highlight(start:key.id,key:startKey,direction:direction) }
                 }.onEnded { value in
                     defer { endPress() }
                     if longPressed {
@@ -351,7 +415,7 @@ struct KeyCap:View {
                     let preferCurrent=refreshKeys()
                     let selected=touches.key(startKey?.id ?? key.id,start:key.id,preferCurrent:preferCurrent) ?? startKey ?? key
                     let direction=flickDirection(value.translation)
-                    if key.flick { send(selected.values[min(direction,selected.values.count-1)]) }
+                    if selected.flick { send(selected.values[min(direction,selected.values.count-1)]) }
                     else if settings.touchMode == .seek {
                         if let selected=touches.target(value.location,correct:settings.touchCorrection,learn:false,start:key.id,preferCurrent:preferCurrent) { send(selected.values[0]) }
                     }
@@ -368,11 +432,11 @@ struct KeyCap:View {
                 .onChange(of:tracking) { if !$0 { DispatchQueue.main.async { if !tracking { endPress() } } } }
                 .onDisappear { endPress() }
     }
-    private func endPress() { holdTask?.cancel();holdTask=nil;pressed=false;longPressed=false;touches.end(key.id);startKey=nil }
+    private func endPress() { holdTask?.cancel();holdTask=nil;longPressed=false;touches.end(key.id);startKey=nil }
     private func send(_ value:String) { action(value,touches.holdingShift(key.id)) }
     var face:some View {
         VStack(spacing:1) {
-            Text(pressed && key.flick ? labels[min(direction,labels.count-1)] : key.label)
+            Text(key.flick ? touches.preview(key.id) ?? key.label:key.label)
                 .font(.system(size:22)).minimumScaleFactor(0.6).lineLimit(1)
             if key.flick && settings.flickHints { Text(labels.dropFirst().joined(separator:" ")).font(.system(size:9)).foregroundStyle(.secondary).lineLimit(1) }
         }.frame(maxWidth:.infinity,maxHeight:.infinity)
@@ -381,7 +445,7 @@ struct KeyCap:View {
             .contentShape(Rectangle()).foregroundStyle(.primary)
             .overlay(alignment:.top) {
                 if highlighted && settings.keyPreview && !longPressed {
-                    Text(key.flick ? labels[min(direction,labels.count-1)]:key.label)
+                    Text(touches.preview(key.id) ?? key.label)
                         .font(.system(size:30)).lineLimit(1).fixedSize()
                         .padding(.horizontal,10).padding(.vertical,8)
                         .frame(minWidth:48,minHeight:54)

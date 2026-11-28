@@ -89,6 +89,28 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(DoublePinyin.ziguang.decode("o","p"),"ai")
         XCTAssertEqual(DoublePinyin.sogou.decode("b","d"),"biang")
     }
+    func testPinyinAndVietnameseUseOneBottomPunctuationKey() throws {
+        for language in [InputLanguage.pinyin,.vietnamese] {
+            for hanNom in [true,false] {
+                var mode=InputMode(language:language,layout:.qwerty);mode.hanNom=hanNom
+                let punctuation=try XCTUnwrap(LayoutCatalog.punctuationKey(for:mode))
+                XCTAssertEqual(punctuation.id,"bottom-punctuation")
+                XCTAssertTrue(punctuation.values.contains(language == .pinyin || hanNom ? "。":"."))
+                for tablet in [true,false] {
+                    for shifted in [true,false] {
+                        let rows=LayoutCatalog.rows(for:mode,shifted:shifted,tablet:tablet)
+                        XCTAssertEqual(rows.map(\.count),[10,9,7])
+                        XCTAssertFalse(rows.flatMap{$0}.contains{$0.code == "COMMA" || $0.code == "PERIOD"})
+                        XCTAssertEqual(Set(rows.flatMap{$0}.map(\.id)+[punctuation.id]).count,27)
+                    }
+                }
+            }
+        }
+        var mode=InputMode(language:.pinyin);mode.doublePinyin = .microsoft
+        XCTAssertTrue(LayoutCatalog.rows(for:mode).flatMap{$0}.contains{$0.code == "SEMICOLON"})
+        XCTAssertNil(LayoutCatalog.punctuationKey(for:.init(language:.japanese,layout:.romaji)))
+        XCTAssertNil(LayoutCatalog.punctuationKey(for:.init(language:.vietnamese,layout:.telex)))
+    }
     func testActualBundledDictionaries() throws {
         let lex=try Lexicon(url:Self.dictionaryURL)
         for (mode,key,text) in [("hanja","한국","韓國"),("japanese","にほん","日本"),("pinyin","nihao","你好"),("zhuyin","ㄋㄧㄏㄠ","你好"),("cangjie","a","日"),("quick","a","日"),("dayi","a","人"),("jyutping","nei5","你"),("vietnamese","toi","tôi"),("nomTelex","a","丫")] {

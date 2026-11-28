@@ -83,15 +83,18 @@ import CoreText
     @MainActor final class AddressDocument:NSObject,UITextDocumentProxy {
         let field=UITextField(frame:CGRect(x:0,y:0,width:320,height:44))
         var hidesSelection=false
+        var hidesContext=false
         let documentIdentifier=UUID()
         var documentInputMode:UITextInputMode? { field.textInputMode }
         var keyboardType:UIKeyboardType { get { field.keyboardType } set { field.keyboardType=newValue } }
         var hasText:Bool { field.hasText }
         var documentContextBeforeInput:String? {
+            if hidesContext { return "" }
             guard let selection=field.selectedTextRange,let range=field.textRange(from:field.beginningOfDocument,to:selection.start) else { return nil }
             return field.text(in:range)
         }
         var documentContextAfterInput:String? {
+            if hidesContext { return "" }
             guard let selection=field.selectedTextRange,let range=field.textRange(from:selection.end,to:field.endOfDocument) else { return nil }
             return field.text(in:range)
         }
@@ -110,6 +113,175 @@ import CoreText
             model.unmark={self.unmarkText()};model.insert={self.insertText($0)};model.erase={self.deleteBackward()}
             model.before={self.documentContextBeforeInput};model.after={self.documentContextAfterInput}
             model.selected={self.selectedText};model.move={self.adjustTextPosition(byCharacterOffset:$0)}
+        }
+    }
+    @MainActor final class MessagingController:KeyboardViewController {
+        let document=AddressDocument()
+        override var textDocumentProxy:UITextDocumentProxy { document }
+        override func makeSettingsStore()->SettingsStore {
+            let store=SettingsStore(allowShared:false,storage:UserDefaults(suiteName:"FusionMessagingTests."+UUID().uuidString)!)
+            store.settings.modes=[.init(language:.korean)]
+            return store
+        }
+    }
+    func testSendingUnconvertedMessageClearsCandidatesWithOpaqueContext() throws {
+        let controller=MessagingController()
+        controller.document.hidesContext=true
+        controller.loadViewIfNeeded()
+        let m=try XCTUnwrap(controller.model)
+        m.store.settings.modes=[.init(language:.pinyin),.init(language:.japanese)]
+        m.changedSettings()
+        m.engine.nativeConfiguration=NativeConfiguration(resources:Bundle.main.bundleURL.appendingPathComponent("PlugIns/FusionKeyboard.appex/Native"),profile:FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        for (index,input,next,expected) in [(0,"taxihuan","ni","ni"),(1,"nihongo","ka","か")] {
+            m.switchMode(index)
+            m.text(input);controller.textDidChange(nil)
+            XCTAssertTrue(m.engine.usesNativeSession)
+            XCTAssertFalse(m.candidates.isEmpty)
+            m.candidatesExpanded=true
+            let old=try XCTUnwrap(m.candidates.first)
+            // Messenger clears the same field, whose text context may exclude
+            // its marked range. hasText is the only observable change here.
+            controller.document.field.text=""
+            controller.textDidChange(nil)
+            XCTAssertTrue(m.candidates.isEmpty)
+            XCTAssertTrue(m.engine.raw.isEmpty)
+            XCTAssertFalse(m.candidatesExpanded)
+            m.loadMoreCandidates(after:old)
+            XCTAssertTrue(m.candidates.isEmpty)
+            m.text(next)
+            XCTAssertEqual(controller.document.field.text,expected)
+            m.commit(predictAfter:false)
+            controller.document.field.text="";controller.textDidChange(nil)
+        }
+    }
+    func testSendingClearsCompositionBeforeNextKeyWithoutNotification() throws {
+        let controller=MessagingController();controller.document.hidesContext=true
+        controller.loadViewIfNeeded()
+        let m=try XCTUnwrap(controller.model)
+        m.engine.nativeConfiguration=nil
+        m.text("ㄱㅏ");XCTAssertEqual(controller.document.field.text,"가")
+        controller.document.field.text=""
+        m.text("ㄴㅏ")
+        XCTAssertEqual(controller.document.field.text,"나")
+        XCTAssertEqual(m.composition,"나")
+    }
+    func testHostNotificationBeforeProxyClearIsReconciledNextTurn() async throws {
+        let controller=MessagingController();controller.document.hidesContext=true
+        controller.loadViewIfNeeded()
+        let m=try XCTUnwrap(controller.model);m.engine.nativeConfiguration=nil
+        m.text("ㄱㅏ")
+        controller.textDidChange(nil)
+        controller.document.field.text=""
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertTrue(m.composition.isEmpty)
+        XCTAssertTrue(m.candidates.isEmpty)
+    }
+    func testCandidatePagingUsesVisibleViewportRatherThanPrefetchedCells() {
+        let size=CGSize(width:390,height:180)
+        XCTAssertTrue(CandidateViewport.containsTail(CGRect(x:0,y:144,width:100,height:36),size:size))
+        XCTAssertFalse(CandidateViewport.containsTail(CGRect(x:0,y:220,width:100,height:36),size:size))
+        XCTAssertFalse(CandidateViewport.containsTail(CGRect(x:430,y:0,width:100,height:36),size:size))
+        XCTAssertFalse(CandidateViewport.containsTail(.zero,size:size))
+        XCTAssertFalse(CandidateViewport.containsTail(CGRect(x:0,y:0,width:100,height:36),size:.zero))
+    }
+    func testBottomPunctuationParticipatesInTouchAndComposition() throws {
+        for language in [InputLanguage.pinyin,.vietnamese] {
+            let m=try model(language),d=TextViewDocument();d.attach(m)
+            let key=try XCTUnwrap(m.punctuationKey)
+            XCTAssertEqual(m.touchKeys.flatMap{$0}.filter{$0.id==key.id}.count,1)
+            let coordinator=KeyboardTouchCoordinator();coordinator.updateKeys(m.touchKeys)
+            XCTAssertEqual(coordinator.key(key.id),key)
+            m.text(language == .pinyin ? "ni":"xin")
+            m.text(key.values[0]);m.commit(predictAfter:false)
+            XCTAssertTrue(d.view.text.hasSuffix(key.values[0]))
+            m.toggleSymbols();XCTAssertNil(m.punctuationKey)
+            m.toggleSymbols();XCTAssertNotNil(m.punctuationKey)
+            m.toggleNumbers();XCTAssertNil(m.punctuationKey)
+        }
+    }
+    func testKeyHitShapeCoversGuttersWithoutGrowingTheVisibleKey() {
+        let left=CGRect(x:0,y:0,width:40,height:43),right=CGRect(x:46,y:0,width:40,height:43)
+        for wide in [false,true] {
+            let shape=KeyHitShape(wide:wide),gap:CGFloat=wide ? 5:7
+            XCTAssertTrue(shape.path(in:left).contains(CGPoint(x:42,y:20)))
+            XCTAssertTrue(shape.path(in:right).contains(CGPoint(x:44,y:20)))
+            let lower=left.offsetBy(dx:0,dy:left.height+gap)
+            XCTAssertTrue(shape.path(in:left).contains(CGPoint(x:20,y:left.maxY+gap/2-0.1)))
+            XCTAssertTrue(shape.path(in:lower).contains(CGPoint(x:20,y:lower.minY-gap/2+0.1)))
+            XCTAssertFalse(shape.path(in:left).contains(CGPoint(x:50,y:20)))
+        }
+    }
+    func testGapTargetRespectsShiftAndKeysWithoutPhysicalCodes() throws {
+        let touches=KeyboardTouchCoordinator()
+        let plain=KeySpec("r",id:"r",code:"R"),shifted=KeySpec("R",id:"r",code:"R")
+        let kana=KeySpec("あ",values:["あ","い","う","え","お"],id:"kana",flick:true)
+        touches.frames=[plain.id:CGRect(x:0,y:0,width:40,height:43),kana.id:CGRect(x:46,y:0,width:40,height:43),"stale":CGRect(x:41,y:0,width:4,height:43)]
+        touches.updateKeys([[shifted,kana]]);touches.begin("r",holdingShift:true)
+        touches.updateKeys([[plain,kana]])
+        for correct in [false,true] {
+            XCTAssertEqual(touches.target(.init(x:42,y:20),correct:correct,learn:true,start:"r")?.values.first,"R")
+            XCTAssertEqual(touches.target(.init(x:44,y:20),correct:correct,learn:true)?.id,kana.id)
+            XCTAssertEqual(touches.target(.init(x:42,y:20),correct:correct,learn:false)?.values.first,"r")
+        }
+        XCTAssertTrue(touches.holdingShift("r"));touches.end("r")
+        XCTAssertFalse(touches.holdingShift("r"))
+    }
+    func testAdaptiveTouchFreezesPriorsAndShiftForEachFinger() throws {
+        let touches=KeyboardTouchCoordinator(),mode=UUID()
+        let a=KeySpec("a",id:"a",code:"A"),b=KeySpec("b",id:"b",code:"B")
+        let upperA=KeySpec("A",id:"a",code:"A"),upperB=KeySpec("B",id:"b",code:"B")
+        touches.frames=["a":CGRect(x:0,y:0,width:40,height:50),"b":CGRect(x:46,y:0,width:40,height:50)]
+        touches.updateKeys([[upperA,upperB]]);touches.updatePredictions(["a":0.000001,"b":1],mode:mode)
+        touches.begin("first",holdingShift:true)
+        touches.updateKeys([[a,b]]);touches.updatePredictions(["a":1,"b":0.000001],mode:mode)
+        touches.begin("second",holdingShift:false)
+        let point=CGPoint(x:39,y:25)
+        XCTAssertEqual(touches.target(point,correct:true,learn:false,start:"first")?.values.first,"B")
+        XCTAssertEqual(touches.target(point,correct:true,learn:false,start:"second")?.values.first,"a")
+        XCTAssertEqual(touches.target(point,correct:false,learn:false,start:"first")?.values.first,"A")
+        touches.end("first");touches.end("second")
+        XCTAssertEqual(touches.target(point,correct:true,learn:false)?.values.first,"a")
+        touches.updatePredictions([:],mode:mode);touches.begin("pending",holdingShift:false)
+        touches.updatePredictions(["a":0.000001,"b":1],mode:mode)
+        XCTAssertEqual(touches.target(point,correct:true,learn:false,start:"pending")?.values.first,"a")
+        touches.end("pending")
+    }
+    func testAdaptiveKanaPreviewUsesSelectedKeyAndFlickDirection() throws {
+        let touches=KeyboardTouchCoordinator()
+        let a=KeySpec("あ",values:["あ","い","う","え","お"],id:"a",flick:true)
+        let ka=KeySpec("か",values:["か","き","く","け","こ"],id:"ka",flick:true)
+        touches.frames=["a":CGRect(x:0,y:0,width:40,height:50),"ka":CGRect(x:46,y:0,width:40,height:50)]
+        touches.updateKeys([[a,ka]]);touches.updatePredictions(["a":0.000001,"ka":1],mode:UUID())
+        touches.begin("a",holdingShift:false)
+        let selected=try XCTUnwrap(touches.target(.init(x:39,y:25),correct:true,learn:false,start:"a"))
+        XCTAssertEqual(selected.id,"ka")
+        touches.highlight(start:"a",key:selected,direction:3)
+        XCTAssertEqual(touches.active["a"],"ka");XCTAssertEqual(touches.preview("ka"),"け")
+        XCTAssertNil(touches.preview("a"))
+        touches.end("a");XCTAssertNil(touches.preview("ka"))
+    }
+    func testAdaptiveTouchUsesExistingCorrectionSwitchAndReleasesCache() async throws {
+        func ready(_ model:KeyboardModel) async throws -> [String:Double] {
+            let deadline=Date().addingTimeInterval(3)
+            while Date()<deadline {
+                let weights=model.touchPriors
+                if !weights.isEmpty { return weights }
+                try await Task.sleep(nanoseconds:1_000_000)
+            }
+            XCTFail("Touch prediction worker did not finish");return [:]
+        }
+        for language in InputLanguage.allCases where language != .emoji {
+            let m=try model(language)
+            m.store.settings.touchCorrection=true
+            XCTAssertTrue(m.touchPriors.isEmpty)
+            let weights=try await ready(m)
+            XCTAssertFalse(weights.isEmpty,"\(language)")
+            XCTAssertFalse(m.engine.hasLoadedNativeResources)
+            m.store.settings.touchCorrection=false;XCTAssertTrue(m.touchPriors.isEmpty)
+            m.releaseIdleResources();m.store.settings.touchCorrection=true
+            XCTAssertTrue(m.touchPriors.isEmpty)
+            let reloaded=try await ready(m)
+            XCTAssertEqual(reloaded,weights)
         }
     }
     func model(_ language:InputLanguage) throws -> KeyboardModel {

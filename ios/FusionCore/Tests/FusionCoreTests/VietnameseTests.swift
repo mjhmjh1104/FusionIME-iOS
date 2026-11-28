@@ -65,8 +65,9 @@ final class VietnameseTests:XCTestCase {
         XCTAssertTrue(InputMode(language:.vietnamese).hanNom)
         for layout in [KeyboardLayout.qwerty,.telex,.vni] {
             var mode=InputMode(language:.vietnamese,layout:layout);mode.hanNom=true
-            let normal=LayoutCatalog.rows(for:mode).flatMap{$0}.flatMap{$0.values}
-            let shifted=LayoutCatalog.rows(for:mode,shifted:true).flatMap{$0}.flatMap{$0.values}
+            let bottom=LayoutCatalog.punctuationKey(for:mode)?.values ?? []
+            let normal=LayoutCatalog.rows(for:mode).flatMap{$0}.flatMap{$0.values}+bottom
+            let shifted=LayoutCatalog.rows(for:mode,shifted:true).flatMap{$0}.flatMap{$0.values}+bottom
             XCTAssertTrue(normal.contains("、"));XCTAssertTrue(normal.contains("。"))
             XCTAssertTrue(shifted.contains("《"));XCTAssertTrue(shifted.contains("》"))
             if layout == .vni { XCTAssertTrue("0123456789".allSatisfy{normal.contains(String($0))}) }

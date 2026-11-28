@@ -79,6 +79,8 @@ def main():
         run_script('fetch_mozc.py')
         run_script('build_resources.py')
 
+    run_script('build_touch_model.py')
+
     native_resources = ROOT / 'Resources/Native'
     native_resources.mkdir(parents=True, exist_ok=True)
     raw = ANDROID / 'app/src/main/res/raw'

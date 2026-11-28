@@ -58,6 +58,31 @@ import AudioToolbox
     private var automaticShift=false,wordAutoCapitalized=false
     private var doubleSpacePeriodInserted=false
     private let haptics=KeyboardHaptics()
+    private struct TouchContext:Equatable {
+        let mode:InputMode,prefix:String,keys:[KeySpec],completions:[String]
+    }
+    private var touchWorker:TouchPredictionQueue?
+    private var touchContext:TouchContext?
+    private var touchRequestID=UUID()
+    private var readyTouchPriors:[String:Double]=[:]
+    var touchPriors:[String:Double] {
+        guard store.settings.touchCorrection,!emoji else { return [:] }
+        let suggestions=mode.language.isLatin ? candidates:[]
+        let context=TouchContext(mode:mode,prefix:engine.touchPredictionPrefix+deadKeys.pending,keys:touchKeys.flatMap{$0},completions:suggestions.map(\.text))
+        if touchContext != context {
+            touchContext=context;readyTouchPriors=[:];touchRequestID=UUID()
+            let requestID=touchRequestID,worker=touchWorker ?? TouchPredictionQueue();touchWorker=worker
+            worker.request(mode:context.mode,prefix:context.prefix,keys:context.keys,candidates:suggestions) { [weak self] weights in
+                DispatchQueue.main.async {
+                    guard let self,self.touchRequestID==requestID else { return }
+                    self.readyTouchPriors=weights
+                }
+            }
+        }
+        // Touch dispatch never waits for disk I/O or a new probability model.
+        // Until this exact input state is ready, use spatial correction alone.
+        return readyTouchPriors
+    }
     init(store:SettingsStore,lexicon:Lexicon? = nil) {
         self.store=store
         let index=store.selectedModeIndex
@@ -81,6 +106,8 @@ import AudioToolbox
     private var koreanConversion:Bool { mode.language == .korean && mode.hanja && mode.koreanConverter != "hangul" && !numericField }
     private var convertsSymbols:Bool { koreanConversion || (mode.language == .japanese && !numericField) }
     var isShifted:Bool { shifted || shiftHeld }
+    var punctuationKey:KeySpec? { !symbols && !isNumberPad && !emoji ? LayoutCatalog.punctuationKey(for:mode):nil }
+    var touchKeys:[[KeySpec]] { rows + (punctuationKey.map { [[$0]] } ?? []) }
     var rows:[[KeySpec]] {
         if isNumberPad { return LayoutCatalog.numbers }
         return symbols ? LayoutCatalog.symbols(second:symbolsSecond,layout:store.settings.symbolLayout):LayoutCatalog.rows(for:mode,shifted:isShifted,numberRow:mode.numberRow ?? store.settings.numberRow,tablet:tabletLayout,capsLocked:capsLocked || (automaticShift && shifted && !shiftHeld))
@@ -330,6 +357,8 @@ import AudioToolbox
         lastCorrection=nil;engine.isResumedWord=false;doubleSpacePeriodInserted=false;latinSpace = .none;deadKeys.reset();reconversion=nil
     }
     func releaseIdleResources() {
+        touchRequestID=UUID();touchContext=nil;readyTouchPriors=[:]
+        touchWorker?.releaseResources()
         if engine.raw.isEmpty { engine.releaseNativeResources(); candidates=[]; candidatesExpanded=false }
     }
     func cancelForExternalChange() {
@@ -403,6 +432,8 @@ import AudioToolbox
             var seen=Set(candidates.map(\.text))
             candidates += (learned+suggestions).filter{seen.insert($0).inserted}.prefix(12).map{Candidate($0)}
         }
+        // Prepare the next key's probabilities after input, ahead of touch-down.
+        _ = touchPriors
     }
     private func insertLatinAutomaticSpace() {
         let context=before?() ?? ""
@@ -454,8 +485,12 @@ import AudioToolbox
         else { store.learn(word,language:mode.language,previous:engine.previousWord) }
     }
     func forget(_ candidate:Candidate) { engine.forget(candidate);store.forget(candidate.text,language:mode.language);sync() }
+    func toggleCandidates() {
+        guard !(prepareInput?() ?? false),!candidates.isEmpty else { return }
+        candidatesExpanded.toggle()
+    }
     func loadMoreCandidates(after candidate:Candidate) {
-        guard candidate.id == candidates.last?.id,engine.hasMoreCandidates else { return }
+        guard !(prepareInput?() ?? false),candidate == candidates.last,engine.hasMoreCandidates else { return }
         engine.loadMoreCandidates();sync()
     }
     private func feedback() {

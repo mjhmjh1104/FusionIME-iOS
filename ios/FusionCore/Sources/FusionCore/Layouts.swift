@@ -16,6 +16,14 @@ public struct KeySpec: Identifiable, Equatable {
 }
 public enum LayoutCatalog {
     private static let punctuation:[Character:String] = [";":"SEMICOLON","'":"APOSTROPHE",",":"COMMA",".":"PERIOD","/":"SLASH","-":"MINUS","=":"EQUALS","[":"LEFT_BRACKET","]":"RIGHT_BRACKET","\\":"BACKSLASH","`":"GRAVE"]
+    /// The phone's alphabet rows keep their key widths; punctuation lives next
+    /// to Space with the other marks available from the same key.
+    public static func punctuationKey(for mode:InputMode)->KeySpec? {
+        guard mode.language == .pinyin || (mode.language == .vietnamese && mode.layout == .qwerty) else { return nil }
+        let values=mode.language == .pinyin ? ["，","。","？","！","、","；","：","…","《","》"]:
+            mode.hanNom ? ["、","。","？","！","，","；","：","…","《","》"]:[",",".","?","!",";",":","…"]
+        return KeySpec(values[0],values:values,id:"bottom-punctuation",code:"COMMA")
+    }
     public static func rows(for mode:InputMode, shifted:Bool = false, numberRow:Bool = false,tablet:Bool = false,capsLocked:Bool = false) -> [[KeySpec]] {
         let layout=mode.layout
         if mode.language.isLatin { return LatinLayouts.rows(mode:mode,shifted:shifted,numberRow:numberRow,tablet:tablet,capsLocked:capsLocked) }
@@ -71,14 +79,18 @@ public enum LayoutCatalog {
             if layout == .dayi { rows[3]+="`\\" }
         } else if numberRow || layout == .vni { rows.insert("1234567890",at:0) }
         if mode.language == .pinyin && mode.doublePinyin.usesSemicolon { rows[rows.count-2]+=";" }
-        if tablet && !extended.contains(layout) {
+        let bottomPunctuation=punctuationKey(for:mode) != nil
+        if bottomPunctuation {
+            rows=rows.map { $0.filter { $0 != "," && $0 != "." } }
+        }
+        if tablet && !extended.contains(layout) && !bottomPunctuation {
             for char in ",." where !rows.joined().contains(char) { rows[rows.count-1].append(char) }
         }
-        if [.pinyin,.zhuyin,.cangjie,.quick,.jyutping].contains(mode.language) && !extended.contains(layout) {
+        if [.pinyin,.zhuyin,.cangjie,.quick,.jyutping].contains(mode.language) && !extended.contains(layout) && !bottomPunctuation {
             for char in ",." where !rows.joined().contains(char) { rows[rows.count-1].append(char) }
         }
         if mode.language == .japanese && layout == .romaji { rows[rows.count-2]+="ー" }
-        if mode.language == .vietnamese && mode.hanNom { for char in ",." where !rows[rows.count-1].contains(char) { rows[rows.count-1].append(char) } }
+        if mode.language == .vietnamese && mode.hanNom && !bottomPunctuation { for char in ",." where !rows[rows.count-1].contains(char) { rows[rows.count-1].append(char) } }
         let tableID:String?
         switch layout {
         case .hangul2: tableID="Hangul2Set.TABLE_KS"

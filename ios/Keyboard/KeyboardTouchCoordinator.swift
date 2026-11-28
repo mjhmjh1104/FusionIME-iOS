@@ -9,9 +9,13 @@ struct KeyFramesPreference:PreferenceKey {
     var frames:[String:CGRect]=[:]
     private var keys:[String:KeySpec]=[:]
     private var pressedKeys:[String:[String:KeySpec]]=[:]
+    private var priors:[String:Double]=[:]
+    private var pressedPriors:[String:[String:Double]]=[:]
+    private var predictionMode:UUID?
     private var heldShiftTouches=Set<String>()
     private let correction=TouchCorrection()
     @Published private(set) var active:[String:String]=[:]
+    private var previews:[String:String]=[:]
     struct Alternatives {
         let start:String,values:[String],frame:CGRect,anchor:CGRect
         var selected:Int?
@@ -43,9 +47,14 @@ struct KeyFramesPreference:PreferenceKey {
     func updateKeys(_ rows:[[KeySpec]]) {
         keys=Dictionary(rows.flatMap{$0}.filter{!$0.isSpacer}.map{($0.id,$0)},uniquingKeysWith:{$1})
     }
+    func updatePredictions(_ weights:[String:Double],mode:UUID) {
+        if predictionMode != mode { pressedPriors=[:];predictionMode=mode }
+        priors=weights
+    }
     func begin(_ start:String,holdingShift:Bool) {
         // Preserve the modifier for a key whose finger lifts after Shift's.
         pressedKeys[start]=keys
+        pressedPriors[start]=priors
         if holdingShift { heldShiftTouches.insert(start) } else { heldShiftTouches.remove(start) }
     }
     func holdingShift(_ start:String)->Bool { heldShiftTouches.contains(start) }
@@ -57,17 +66,32 @@ struct KeyFramesPreference:PreferenceKey {
     }
     func target(_ point:CGPoint,correct:Bool,learn:Bool,start:String?=nil,preferCurrent:Bool=false) -> KeySpec? {
         let keys=keys(start:start,preferCurrent:preferCurrent)
+        let frames=frames.filter{keys[$0.key] != nil}
         let codes=keys.compactMapValues { key -> String? in
             guard let code=key.code,code.count==1 || ["SEMICOLON","APOSTROPHE","PERIOD","COMMA","SLASH"].contains(code) else { return nil }
             return code
         }
-        let id=correct ? correction.corrected(point:point,frames:frames,codes:codes,learn:learn):frames.first(where:{$0.value.contains(point)})?.key
+        // Keep probabilities at touch-down even if another finger types or
+        // releases Shift before this finger lifts.
+        let weights=start.flatMap{pressedPriors[$0]} ?? priors
+        let id=correct ? correction.corrected(point:point,frames:frames,codes:codes,learn:learn,priors:weights):TouchCorrection.nearest(point:point,frames:frames)
         return id.flatMap { keys[$0] }
     }
-    func highlight(start:String,key:KeySpec?) { active[start]=key?.id }
+    func highlight(start:String,key:KeySpec?,direction:Int=0) {
+        if let key {
+            let labels=key.hints ?? key.values
+            previews[start]=key.flick ? labels[min(direction,labels.count-1)]:key.label
+        } else { previews.removeValue(forKey:start) }
+        active[start]=key?.id
+    }
+    func preview(_ id:String)->String? {
+        active.keys.sorted().first(where:{active[$0]==id}).flatMap{previews[$0]}
+    }
     func end(_ start:String) {
+        previews.removeValue(forKey:start)
         active.removeValue(forKey:start);pressedKeys.removeValue(forKey:start);heldShiftTouches.remove(start)
+        pressedPriors.removeValue(forKey:start)
         if alternatives?.start==start { alternatives=nil }
     }
-    func reset() { active=[:];alternatives=nil }
+    func reset() { previews=[:];active=[:];alternatives=nil }
 }
